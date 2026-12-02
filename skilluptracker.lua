@@ -1,6 +1,6 @@
 addon.name      = 'skilluptracker';
 addon.author    = 'Jull (Original idea by Mujihina)';
-addon.version   = '1.03';
+addon.version   = '1.04';
 addon.desc      = 'Displays current decimal and cap in skillup messages.';
 addon.link      = 'https://github.com/Jull256/skilluptracker/';
 
@@ -11,6 +11,8 @@ local chat = require('chat');
 local grades = require('job_grades')
 local imgui = require('imgui');
 local skills = require('skills');
+local automatonCap = require('automaton_caps');
+local puppetmaster = 18;
 
 local defaults = T{
     skill_levels = {};
@@ -213,8 +215,20 @@ local function getSkillObject(skillID)
     return Skill;
 end
 
+local function isAutomatonSkill(skillID)
+    return skillID >= 22 and skillID <= 24;
+end
+
 local function getSkillCap(pSkill, skillID)
-    if (skillID >= 48) then
+    if (isAutomatonSkill(skillID)) then
+        local player = AshitaCore:GetMemoryManager():GetPlayer();
+        local subJob = player:GetMainJob() ~= puppetmaster;
+        if (subJob and player:GetSubJob() ~= puppetmaster) then return nil; end
+        local parts = skilluptracker.AutomatonParts;
+        if (not parts) then return nil; end
+        local level = subJob and player:GetSubJobLevel() or player:GetMainJobLevel();
+        return automatonCap(skillID, parts.head, parts.frame, level);
+    elseif (skillID >= 48) then
         return (pSkill:GetRank() + 1) * 10;
     else
         return get_max_level(skillID);
@@ -226,7 +240,7 @@ local function getSkillUpColor(amount)
 end
 
 local function sendDecimalSkillupMessage(skillname, skillAmount, total, cap)
-    local capped = total / 10 >= cap;
+    local capped = total and cap and total / 10 >= cap;
     local colors = skilluptracker.Settings.colors;
     AshitaCore:GetChatManager():AddChatMessage(skilluptracker.MsgMode, false,
         chat.color1(colors.msg, 'Your ')
@@ -234,21 +248,21 @@ local function sendDecimalSkillupMessage(skillname, skillAmount, total, cap)
         :append(chat.color1(colors.msg, ' skill rises '))
         :append(chat.color1(getSkillUpColor(skillAmount), ('0.%d'):fmt(skillAmount)))
         :append(chat.color1(colors.msg, ' points ('))
-        :append(chat.color1(capped and colors.cap or colors.uncap, ("%0.1f"):fmt(total / 10)))
-        :append(chat.color1(capped and colors.cap or colors.uncap, (" / %d"):fmt(cap)))
+        :append(chat.color1(capped and colors.cap or colors.uncap, total and ("%0.1f"):fmt(total / 10) or "?"))
+        :append(chat.color1(capped and colors.cap or colors.uncap, (" / %s"):fmt(cap or "?")))
         :append(chat.color1(colors.msg, ')'))
     );
 end
 
 local function sendFullSkillupMessage(skillname, skillLevel, cap)
-    local capped = skillLevel >= cap;
+    local capped = cap and skillLevel >= cap;
     local colors = skilluptracker.Settings.colors;
     AshitaCore:GetChatManager():AddChatMessage(skilluptracker.MsgMode, false,
         chat.color1(colors.msg, 'Your ')
         :append(chat.color1(colors.skillname, skillname))
         :append(chat.color1(colors.msg, ' skill reaches level '))
         :append(chat.color1(capped and colors.cap or colors.uncap, ('%d'):fmt(skillLevel)))
-        :append(chat.color1(capped and colors.cap or colors.uncap, (" / %d"):fmt(cap)))
+        :append(chat.color1(capped and colors.cap or colors.uncap, (" / %s"):fmt(cap or "?")))
     );
 end
 
@@ -257,30 +271,46 @@ end
 * desc : Event called when the addon is processing incoming packets.
 --]]
 ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
-    -- Packet: Battle Message
-    if (e.id == 0x29) then
+    if (e.id == 0x0A) then
+        skilluptracker.AutomatonParts = nil;
+    elseif (e.id == 0x44) then
+        -- Extended Job (PUP): job at 0x04, head/frame at 0x08/0x09.
+        local data = e.data_modified;
+        if (data and #data >= 0xA and data:byte(0x05) == puppetmaster) then
+            skilluptracker.AutomatonParts = {head = data:byte(0x09), frame = data:byte(0x0A)};
+        end
+    elseif (e.id == 0x29) then
         local packet = ffi.cast('packet_battlemsg_s2c_t*', e.data_modified_raw);
 
         -- Decimal skillup
         if (packet.MessageNum == 38) then
             local skillID = packet.Data;
             local skillAmount = packet.Data2;
-            local pSkill = getSkillObject(skillID);
             local sSkill = skills[skillID];
-            if (not pSkill or not sSkill) then return; end
-            local savedLevel = skilluptracker.Settings.skill_levels[skillID] or pSkill:GetSkill() * 10;
+            if (not sSkill) then return; end
+            local pSkill;
+            if (not isAutomatonSkill(skillID)) then
+                pSkill = getSkillObject(skillID);
+                if (not pSkill) then return; end
+            end
+            local savedLevel = skilluptracker.Settings.skill_levels[skillID];
+            -- 0x62 clears these three slots. Wait for the first whole-level
+            -- message if there is no saved automaton total.
+            if (not savedLevel and not isAutomatonSkill(skillID)) then
+                savedLevel = pSkill:GetSkill() * 10;
+            end
             local skillCap = getSkillCap(pSkill, skillID);
 
             -- Increment
-            savedLevel = savedLevel + skillAmount;
-
-            -- Update the saved value
-            skilluptracker.Settings.skill_levels[skillID] = savedLevel;
-            settings.save();
+            if (savedLevel) then
+                savedLevel = savedLevel + skillAmount;
+                skilluptracker.Settings.skill_levels[skillID] = savedLevel;
+                settings.save();
+            end
 
             -- Wait until the next frame so a following level-up can correct this total.
             local message = {
-                skillname = sSkill['en']:lower(), amount = skillAmount,
+                skillname = sSkill['en']:lower(), amount = skillAmount, skillID = skillID,
                 total = savedLevel, cap = skillCap,
             };
             table.insert(skilluptracker.PendingMessages, message);
@@ -294,9 +324,13 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
             local skillID = packet.Data;
             local skillLevel = packet.Data2;
             local savedLevel = skilluptracker.Settings.skill_levels[skillID] or 0;
-            local pSkill = getSkillObject(skillID);
             local sSkill = skills[skillID];
-            if (not pSkill or not sSkill) then return; end
+            if (not sSkill) then return; end
+            local pSkill;
+            if (not isAutomatonSkill(skillID)) then
+                pSkill = getSkillObject(skillID);
+                if (not pSkill) then return; end
+            end
             local skillCap = getSkillCap(pSkill, skillID);
 
             local gain = skilluptracker.PendingGains[skillID];
@@ -306,7 +340,7 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
                 -- level.(N-1), bounded by the next level and the skill cap.
                 -- For a 0.1 gain the server therefore confirms the exact total.
                 local maximum = math.min(minimum + gain.amount - 1,
-                    minimum + 9, skillCap * 10);
+                    minimum + 9, skillCap and skillCap * 10 or math.huge);
                 savedLevel = math.max(minimum, math.min(savedLevel, maximum));
                 gain.total = savedLevel;
             elseif (math.floor(savedLevel / 10) ~= skillLevel) then
@@ -317,7 +351,7 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
             settings.save();
 
             table.insert(skilluptracker.PendingMessages, {
-                skillname = sSkill['en']:lower(), level = skillLevel, cap = skillCap,
+                skillname = sSkill['en']:lower(), level = skillLevel, cap = skillCap, skillID = skillID,
             });
 
             -- Prevent the client from sending another message
@@ -347,10 +381,15 @@ end);
 --]]
 ashita.events.register('d3d_present', 'skilluptracker_HandleRender', function ()
     for _, message in ipairs(skilluptracker.PendingMessages) do
+        -- A level crossing may deliver the first PUP packet after a reload.
+        local cap = message.cap;
+        if (cap == nil and isAutomatonSkill(message.skillID)) then
+            cap = getSkillCap(nil, message.skillID);
+        end
         if (message.amount) then
-            sendDecimalSkillupMessage(message.skillname, message.amount, message.total, message.cap);
+            sendDecimalSkillupMessage(message.skillname, message.amount, message.total, cap);
         else
-            sendFullSkillupMessage(message.skillname, message.level, message.cap);
+            sendFullSkillupMessage(message.skillname, message.level, cap);
         end
     end
     skilluptracker.PendingMessages = {};
