@@ -1,6 +1,6 @@
 addon.name      = 'skilluptracker';
 addon.author    = 'Jull (Original idea by Mujihina)';
-addon.version   = '1.02';
+addon.version   = '1.03';
 addon.desc      = 'Displays current decimal and cap in skillup messages.';
 addon.link      = 'https://github.com/Jull256/skilluptracker/';
 
@@ -25,6 +25,8 @@ local defaults = T{
 }
 
 local skilluptracker = {
+    PendingMessages = {},
+    PendingGains = {},
     Visible = {false},
     Settings = settings.load(defaults),
     Player = AshitaCore:GetMemoryManager():GetPlayer(),
@@ -265,8 +267,8 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
             local skillAmount = packet.Data2;
             local pSkill = getSkillObject(skillID);
             local sSkill = skills[skillID];
-            local savedLevel = skilluptracker.Settings.skill_levels[skillID] or pSkill:GetSkill() * 10;
             if (not pSkill or not sSkill) then return; end
+            local savedLevel = skilluptracker.Settings.skill_levels[skillID] or pSkill:GetSkill() * 10;
             local skillCap = getSkillCap(pSkill, skillID);
 
             -- Increment
@@ -276,8 +278,13 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
             skilluptracker.Settings.skill_levels[skillID] = savedLevel;
             settings.save();
 
-            -- Send the skillup message to the log
-            sendDecimalSkillupMessage(sSkill['en']:lower(), skillAmount, savedLevel, skillCap);
+            -- Wait until the next frame so a following level-up can correct this total.
+            local message = {
+                skillname = sSkill['en']:lower(), amount = skillAmount,
+                total = savedLevel, cap = skillCap,
+            };
+            table.insert(skilluptracker.PendingMessages, message);
+            skilluptracker.PendingGains[skillID] = message;
 
             -- Prevent the client from sending another message
             e.blocked = true;
@@ -292,14 +299,26 @@ ashita.events.register('packet_in', 'skilluptracker_PacketIn', function (e)
             if (not pSkill or not sSkill) then return; end
             local skillCap = getSkillCap(pSkill, skillID);
 
-            -- Update the saved value if we're not sync'd
-            if (math.floor(savedLevel / 10) ~= skillLevel) then
-                skilluptracker.Settings.skill_levels[skillID] = skillLevel * 10;
+            local gain = skilluptracker.PendingGains[skillID];
+            local minimum = skillLevel * 10;
+            if (gain and gain.amount > 0) then
+                -- A crossing by N tenths can end only between level.0 and
+                -- level.(N-1), bounded by the next level and the skill cap.
+                -- For a 0.1 gain the server therefore confirms the exact total.
+                local maximum = math.min(minimum + gain.amount - 1,
+                    minimum + 9, skillCap * 10);
+                savedLevel = math.max(minimum, math.min(savedLevel, maximum));
+                gain.total = savedLevel;
+            elseif (math.floor(savedLevel / 10) ~= skillLevel) then
+                savedLevel = minimum;
             end
+            skilluptracker.PendingGains[skillID] = nil;
+            skilluptracker.Settings.skill_levels[skillID] = savedLevel;
+            settings.save();
 
-            -- Send the skillup message to the log
-            -- pSkill:IsCapped() seems to return false for synthesis crafts under max rank
-            sendFullSkillupMessage(sSkill['en']:lower(), skillLevel, skillCap);
+            table.insert(skilluptracker.PendingMessages, {
+                skillname = sSkill['en']:lower(), level = skillLevel, cap = skillCap,
+            });
 
             -- Prevent the client from sending another message
             e.blocked = true;
@@ -327,6 +346,15 @@ end);
 * desc : Event called when the Direct3D device is presenting a scene.
 --]]
 ashita.events.register('d3d_present', 'skilluptracker_HandleRender', function ()
+    for _, message in ipairs(skilluptracker.PendingMessages) do
+        if (message.amount) then
+            sendDecimalSkillupMessage(message.skillname, message.amount, message.total, message.cap);
+        else
+            sendFullSkillupMessage(message.skillname, message.level, message.cap);
+        end
+    end
+    skilluptracker.PendingMessages = {};
+
     if (not skilluptracker.Visible[1]) then return; end
     
     -- Draw config window
